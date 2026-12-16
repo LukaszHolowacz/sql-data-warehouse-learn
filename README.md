@@ -1,127 +1,120 @@
-# 🏗️ SQL Data Warehouse - Medallion Architecture
+# SQL Data Warehouse Project (PostgreSQL)
 
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-19-336791?style=for-the-badge&logo=postgresql&logoColor=white)
-![Architecture](https://img.shields.io/badge/Architecture-Medallion-d97706?style=for-the-badge)
-![Data Modeling](https://img.shields.io/badge/Modeling-Star_Schema-eab308?style=for-the-badge)
-
-> [!IMPORTANT]
-> **Cel projektu:** Budowa nowoczesnej hurtowni danych w PostgreSQL w oparciu o architekturę **Medallion (Bronze -> Silver -> Gold)**. Projekt konsoliduje rozproszone dane sprzedażowe, produktowe i klienckie z systemów ERP oraz CRM w spójny model wymiarowy (*Star Schema*) gotowy do analizy biznesowej.
+This is a personal learning project where I build a data warehouse from scratch using **PostgreSQL** and the **Medallion Architecture** (Bronze, Silver, Gold). The goal of this project is to practice designing an ETL pipeline in SQL—starting from raw CSV files coming from two different source systems (CRM and ERP), cleaning and standardizing the data, and finally exposing it in an analytics-ready **Star Schema**.
 
 ---
 
-## 🎯 1. Zakres i założenia biznesowe
-- **Źródła danych:** Surowe pliki CSV eksportowane z dwóch systemów źródłowych - **CRM** (dane klientów, produkty, transakcje sprzedaży) oraz **ERP** (kategorie produktów, lokalizacje, dane demograficzne).
-- **Odbiorca końcowy:** Analitycy danych oraz zespoły raportowe (BI) potrzebujące jednego, zweryfikowanego źródła prawdy (*Single Source of Truth*).
-- **Główny rezultat:** Automatyzacja ładowania surowych plików, eliminacja duplikatów oraz anomalii jakościowych, a następnie udostępnienie czystych tabel faktów i wymiarów.
+## Architecture & Data Flow
+
+The warehouse is split into three PostgreSQL schemas inside the `data_warehouse` database, following the Medallion Architecture:
+
+![Data Flow Diagram](docs/data_flow_diagram.jpg)
+
+1. **Bronze Layer (`bronze`)**  
+   Stores raw data loaded directly from the source CSV files without changing its structure. Data is loaded using the `bronze.load_bronze()` stored procedure, which truncates each table before running `COPY` to avoid duplicates during full reloads. The procedure also measures execution time for each table and includes basic error handling.
+
+2. **Silver Layer (`silver`)**  
+   Contains cleaned, standardized, and transformed data ready for modeling. The `silver.load_silver_data()` procedure handles:
+   - Removing duplicate records (keeping the most recent customer entry) and filtering out invalid IDs
+   - Trimming unwanted spaces from text fields
+   - Mapping short codes to readable values (e.g., gender, marital status, product lines, and country names)
+   - Splitting composite keys (`prd_key` into `prd_cat_id` and `prd_key`) and fixing ERP customer ID prefixes
+   - Converting integer dates into proper `DATE` values and handling invalid or future dates
+   - Calculating historical product end dates using `LEAD()`
+   - Recalculating missing, zero, or inconsistent sales and price values
+   - Adding a `dwh_create_date` metadata column to track load timestamps
+
+3. **Gold Layer (`gold`)**  
+   Business-ready layer built with SQL views organized as a **Star Schema** for reporting and analysis:
+   - `gold.dim_customers` – combines CRM customer info with ERP demographic and location data, resolves gender values, and generates a `customer_key` surrogate key.
+   - `gold.dim_products` – merges CRM product details with ERP categories, filters out historical product versions, and generates a `product_key` surrogate key.
+   - `gold.fact_sales` – connects sales transactions to the customer and product dimensions using surrogate keys.
+
+![Sales Data Mart Star Schema](docs/gold/data_model.jpg)
 
 ---
 
-## 🔄 2. Architektura przepływu danych
-
-```mermaid
-flowchart LR
-    A[(Źródła Danych<br/>CRM & ERP CSV)] -->|Ingestia 1:1| B[Bronze Layer<br/>Surowe dane]
-    B -->|Czyszczenie &<br/>deduplikacja| C[Silver Layer<br/>Dane zweryfikowane]
-    C -->|Modelowanie<br/>Star Schema| D[Gold Layer<br/>Fakty i Wymiary]
-    D --> E[Zapytania Analityczne / BI]
-
-    style A fill:#e0f2fe,stroke:#0284c7,stroke-width:2px,color:#0c4a6e
-    style B fill:#fef3c7,stroke:#b45309,stroke-width:2px,color:#78350f
-    style C fill:#f1f5f9,stroke:#64748b,stroke-width:2px,color:#1e293b
-    style D fill:#fef9c3,stroke:#eab308,stroke-width:2px,color:#713f12
-    style E fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
-```
-
----
-
-## 🛠️ 3. Stack technologiczny
-
-| Obszar | Technologia | Zastosowanie w projekcie |
-| :--- | :--- | :--- |
-| **Silnik bazy danych** | PostgreSQL 19 (PL/pgSQL) | Przechowywanie warstw `bronze`, `silver`, `gold` oraz procedury ETL |
-| **Narzędzia SQL** | `psql` (CLI) & pgAdmin 4 | Uruchamianie skryptów z terminala, import CSV oraz administracja bazą |
-| **Modelowanie danych** | Medallion + Star Schema | Separacja surowych danych od tabel faktów i wymiarów |
-| **Kontrola wersji** | Git & GitHub | Wersjonowanie skryptów DDL/DML i dokumentacji |
-
----
-
-## 🏛️ 4. Opis warstw i model danych
-
-### 🟤 Warstwa Bronze (Raw)
-- Przechowuje surowe dane **1:1** w 6 tabelach źródłowych (`crm_cust_info`, `crm_prd_info`, `crm_sales_details`, `erp_px_cat_g1v2`, `erp_loc_a101`, `erp_cust_az12`) dokładnie w takiej strukturze, w jakiej pochodzą z plików CSV.
-- Ładowanie realizowane jest za pomocą procedury składowanej `bronze.load_bronze()` w trybie pełnym (`TRUNCATE` + natywne `COPY`) bez modyfikacji wartości - warstwa pełni rolę audytową i pozwala odtworzyć stan źródła.
-- Procedura loguje postęp oraz czas wykonania poszczególnych operacji przy użyciu `RAISE NOTICE` i `clock_timestamp()`, a blok `EXCEPTION` gwarantuje atomowość całego ładowania.
-
-### ⚪ Warstwa Silver (Cleansed & Conformed)
-- **Standaryzacja:** Usuwanie zbędnych białych znaków (`TRIM`), mapowanie skrótów na pełne nazwy biznesowe oraz ujednolicanie typów dat i liczb.
-- **Deduplikacja:** Eliminacja zduplikowanych rekordów przy użyciu funkcji okna (`ROW_NUMBER() OVER(PARTITION BY ...)`).
-- **Obsługa anomalii:** Korekta ujemnych lub brakujących wartości sprzedaży oraz obsługa wartości `NULL`.
-
-### 🟡 Warstwa Gold (Business Ready - Star Schema)
-- **Tabela faktów:** `gold.fact_sales` - centralna tabela przechowująca metryki sprzedaży (wartość, ilość, cena) oraz klucze obce do wymiarów.
-- **Tabele wymiarów:** `gold.dim_customers` oraz `gold.dim_products` - zdenormalizowane wymiary łączące informacje z obu systemów źródłowych (CRM + ERP).
-
----
-
-## ⚖️ 5. Kluczowe decyzje inżynieryjne (Engineering Trade-offs)
-- **Idempotentność skryptów i procedur:** Zarówno skrypt inicjalizujący (`DROP DATABASE ... WITH (FORCE)`), jak i procedura `bronze.load_bronze()` (`TRUNCATE` + `COPY`) mogą być uruchamiane wielokrotnie bez ryzyka duplikacji danych czy błędów stanu.
-- **Atomowość ładowania (Transactional Rollback):** Wykorzystanie bloku `EXCEPTION WHEN OTHERS THEN` w PL/pgSQL sprawia, że błąd podczas ładowania dowolnego pliku CSV automatycznie wycofuje wszystkie zmiany z bieżącej sesji procedury, chroniąc hurtownię przed stanem częściowego załadowania.
-- **Separacja schematów w jednej bazie:** Zamiast rozbijać warstwy na osobne bazy danych, projekt wykorzystuje schematy `bronze`, `silver` i `gold` wewnątrz `data_warehouse`, co upraszcza zarządzanie uprawnieniami i krzyżowe zapytania między warstwami.
-- **Skrypty pisane pod CLI (`psql`) z obsługą GUI:** Kod jest zoptymalizowany pod automatyzację w terminalu (`ON_ERROR_STOP=1`), zachowując pełną kompatybilność z narzędziami graficznymi (pgAdmin 4).
-
----
-
-## 📂 6. Struktura repozytorium
+## Repository Structure
 
 ```text
-├── datasets/                   # Pliki źródłowe CSV (source_crm oraz source_erp)
-├── docs/                       # Diagramy przepływu danych i słownik danych
+sql-data-warehouse-learn/
+├── datasets/
+│   ├── source_crm/            # Raw CRM CSV files (cust_info, prd_info, sales_details)
+│   └── source_erp/            # Raw ERP CSV files (CUST_AZ12, LOC_A101, PX_CAT_G1V2)
+├── docs/
+│   ├── bronze/                # Bronze layer relations diagram
+│   ├── silver/                # Silver layer relations diagram
+│   ├── gold/                  # Gold layer relations & Star Schema diagrams
+│   ├── data_catalog.md        # Column descriptions for the Gold layer
+│   ├── data_flow_diagram.jpg  # End-to-end data flow diagram
+│   └── naming_conventions.md  # Naming rules for tables, columns, and procedures
 ├── scripts/
-│   ├── init_database.sql       # Inicjalizacja bazy data_warehouse oraz schematów Medallion
+│   ├── init_database.sql      # Creates the data_warehouse database and schemas
 │   ├── bronze/
-│   │   ├── init_tables.sql     # Definicje DDL surowych tabel warstwy Bronze
-│   │   └── load_bronze.sql     # Procedura bronze.load_bronze() ładująca pliki CSV
-│   ├── silver/                 # Transformacje, czyszczenie i logika warstwy Silver
-│   └── gold/                   # Widoki/tabele wymiarowe i faktów (Star Schema)
-├── tests/                      # Zapytania weryfikujące jakość danych (Data Quality checks)
-├── .gitignore
-└── README.md
+│   │   ├── init_tables.sql    # Creates Bronze layer tables
+│   │   └── load_bronze.sql    # Stored procedure to load CSV files into Bronze
+│   ├── silver/
+│   │   ├── init_tables.sql    # Creates Silver layer tables
+│   │   └── load_silver.sql    # Stored procedure to clean and load data into Silver
+│   └── gold/
+│       └── init_gold.sql      # Creates Gold layer dimension and fact views
+├── tests/
+│   ├── test_silver.sql        # Data quality checks for Silver tables
+│   └── test_gold.sql          # Surrogate key and referential integrity checks for Gold
+└── LICENSE
 ```
 
 ---
 
-## 🚀 7. Jak uruchomić projekt
+## How to Run
 
-### 1. Inicjalizacja bazy danych i schematów (`psql`)
-Skrypt `scripts/init_database.sql` jest przygotowany pod klienta terminalowego `psql` i automatycznie przełącza sesję na nowo utworzoną bazę za pomocą komendy `\c data_warehouse`:
+### Prerequisites
+- PostgreSQL installed locally (you can use `psql`, pgAdmin, or any other SQL client).
 
-```bash
-# macOS (Postgres.app / Homebrew)
-psql -d postgres -v ON_ERROR_STOP=1 -f scripts/init_database.sql
+### Execution Steps
 
-# Linux / Ubuntu Server
-sudo -u postgres psql -v ON_ERROR_STOP=1 -f scripts/init_database.sql
-```
+1. **Create the database and schemas**  
+   Run `scripts/init_database.sql`.
+   > **Warning (PostgreSQL):** PostgreSQL does not support the `USE` statement like SQL Server. If you run the script in `psql`, `\c data_warehouse` will switch databases automatically. If you use **pgAdmin** or another GUI tool, run Part 1 on the `postgres` database, then open a Query Tool on `data_warehouse`, comment out `\c data_warehouse`, and run Part 2.
 
-> [!NOTE]
-> **Uruchamianie w pgAdmin 4:** Narzędzia graficzne nie obsługują terminalowej komendy `\c`. Jeśli wykonujesz plik w pgAdminie, zakomentuj linię `-- \c data_warehouse`, uruchom **Part 1** na bazie `postgres`, a następnie otwórz **Query Tool** na bazie `data_warehouse` i wykonaj **Part 2**.
+2. **Initialize and load the Bronze layer**  
+   - Run `scripts/bronze/init_tables.sql` to create all raw tables.
+   - Open `scripts/bronze/load_bronze.sql` and update the CSV file paths (`/path/to/sql-data-warehouse-project/datasets/...`) to match the absolute path on your machine.
+   - Run `scripts/bronze/load_bronze.sql` to create and execute the procedure. Next time the source files change, you can simply run:
+     ```sql
+     CALL bronze.load_bronze();
+     ```
 
-### 2. Utworzenie i zasilenie warstwy Bronze
-Przed uruchomieniem ładowania upewnij się, że ścieżki do plików CSV w pliku `scripts/bronze/load_bronze.sql` wskazują lokalny katalog `datasets/` na Twojej maszynie.
+3. **Initialize and load the Silver layer**  
+   - Run `scripts/silver/init_tables.sql` to create the Silver tables.
+   - Run `scripts/silver/load_silver.sql` to create the cleaning procedure and load the data (later you can just run `CALL silver.load_silver_data();`).
 
-```bash
-# 1. Utworzenie pustych tabel warstwy Bronze
-psql -d data_warehouse -v ON_ERROR_STOP=1 -f scripts/bronze/init_tables.sql
+4. **Create the Gold layer views**  
+   - Run `scripts/gold/init_gold.sql` after the Silver layer is loaded.
 
-# 2. Rejestracja i wywołanie procedury ładującej dane
-psql -d data_warehouse -v ON_ERROR_STOP=1 -f scripts/bronze/load_bronze.sql
-```
+5. **Run data quality tests**  
+   - Run `tests/test_silver.sql` and `tests/test_gold.sql`.
+   - Every query in both test scripts is expected to return an **empty result set**.
 
-Po zarejestrowaniu procedury kolejne przeładowania warstwy surowej można wywoływać bezpośrednio z poziomu SQL:
+---
 
-```sql
-CALL bronze.load_bronze();
-```
+## Documentation
 
-### 3. Transformacje Silver, Gold i testy jakości
-Po załadowaniu warstwy surowej wykonaj kolejno skrypty z katalogów `scripts/silver/` oraz `scripts/gold/`, a na koniec uruchom zapytania kontrolne z folderu `tests/`, aby potwierdzić spójność kluczy i brak duplikatów.
+More details about the project design and conventions can be found in the `docs/` folder:
+- [Data Catalog](docs/data_catalog.md) – descriptions of the Gold layer views and their columns
+- [Naming Conventions](docs/naming_conventions.md) – rules used across schemas, tables, keys, and stored procedures
+- Layer relation diagrams: [Bronze](docs/bronze/bronze_layer_relations.jpg), [Silver](docs/silver/silver_layer_relations.jpg), [Gold](docs/gold/gold_layer_relations.jpg)
+
+---
+
+## About Me
+
+Hi, I'm **Łukasz Hołowacz**, and I've been interested in programming for a long time. I graduated from ZSCHiE in Gdynia with a Programming Technician diploma (INF.03 and INF.04 qualifications), and I'm currently studying Computer Science part-time at Gdańsk University of Technology.
+
+Alongside my studies, I work full-time on the museum ship *Dar Pomorza*. Lately, I've gotten really interested in data engineering, so I build projects like this one outside of university to get more practical experience with SQL and data architecture. Outside of computers, I'm into endurance sports (especially triathlon), taking care of animals and aquariums, and working on older cars.
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
